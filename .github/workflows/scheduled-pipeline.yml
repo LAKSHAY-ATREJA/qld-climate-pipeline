@@ -1,0 +1,64 @@
+name: Scheduled pipeline
+
+on:
+  schedule:
+    - cron: "17 20 * * *"   # 06:17 Brisbane time, daily
+  workflow_dispatch:
+    inputs:
+      start:
+        description: "Backfill start date (YYYY-MM-DD); empty = last 14 days"
+        required: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      # Keep the warehouse between runs so the daily job stays incremental
+      - name: Restore warehouse
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: warehouse-${{ github.run_id }}
+          restore-keys: warehouse-
+
+      - name: Extract, load, transform, test
+        run: |
+          if [ -n "${{ github.event.inputs.start }}" ]; then
+            python -m pipeline.run --start "${{ github.event.inputs.start }}"
+          else
+            python -m pipeline.run --days 14
+          fi
+
+      - name: Save warehouse
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: warehouse-${{ github.run_id }}
+
+      - name: Publish marts as CSV
+        if: success()
+        run: |
+          mkdir -p out
+          python - <<'PY'
+          import sqlite3, csv
+          conn = sqlite3.connect("data/warehouse.db")
+          for table in ("fct_monthly_climate", "fct_hot_spells"):
+              cur = conn.execute(f"SELECT * FROM {table}")
+              with open(f"out/{table}.csv", "w", newline="") as f:
+                  w = csv.writer(f)
+                  w.writerow([c[0] for c in cur.description])
+                  w.writerows(cur)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: marts
+          path: out/
